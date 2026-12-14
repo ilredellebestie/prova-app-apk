@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Nome app</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0 auto; max-width: 600px; background: #fff; color: #222;
+           padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom)); }
+    input[type=text], button { font: inherit; padding: 10px 14px; }
+    form { display: flex; gap: 8px; }
+    form input { flex: 1; min-width: 0; }
+    ul { list-style: none; padding: 0; }
+    li { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+         padding: 8px 0; border-bottom: 1px solid #ddd; }
+    section { margin-top: 24px; }
+    #warning { background: #fff3cd; padding: 12px; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <h1 id="appTitle"></h1>
+  <p id="warning" class="hidden">I dati salvati erano illeggibili: ne ho tenuto una copia e sono ripartito da zero.</p>
+  <form id="addForm">
+    <input type="text" id="newItem" placeholder="Nuova voce" autocomplete="off" required>
+    <button type="submit">Aggiungi</button>
+  </form>
+  <ul id="list"></ul>
+  <p id="message" role="status"></p>
+
+  <!-- BASE: dati e schermata -->
+  <script>
+    // DA CAMBIARE per ogni app. La chiave deve essere unica: sul web le app
+    // pubblicate sullo stesso indirizzo GitHub Pages condividono la memoria.
+    const APP_NAME = 'Nome app';
+    const STORAGE_KEY = 'nomeapp_v1';
+    const FORMAT_VERSION = 1;
+
+    const changeListeners = [];
+    let corruptDataFound = false;
+    let state = loadState();
+
+    function createDefaultState() {
+      return { formatVersion: FORMAT_VERSION, items: [] };
+    }
+
+    // DA ADATTARE quando cambia la struttura dei dati
+    function isValidState(data) {
+      return Boolean(data) && data.formatVersion === FORMAT_VERSION && Array.isArray(data.items)
+        && data.items.every(i => i && typeof i.id === 'string' && typeof i.text === 'string');
+    }
+
+    function loadState() {
+      let raw = null;
+      try {
+        raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) return createDefaultState();
+        const parsed = JSON.parse(raw);
+        if (isValidState(parsed)) return parsed;
+      } catch (e) {
+        // gestito sotto
+      }
+      if (raw) {
+        try {
+          localStorage.setItem(STORAGE_KEY + '_corrotto_' + Date.now(), raw);
+        } catch (e) {
+          // memoria piena: nessuna copia possibile
+        }
+        corruptDataFound = true;
+      }
+      return createDefaultState();
+    }
+
+    function saveState() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      render();
+      changeListeners.forEach(fn => fn());
+    }
+
+    function showMessage(text) {
+      document.getElementById('message').textContent = text;
+    }
+
+    function render() {
+      const list = document.getElementById('list');
+      list.textContent = '';
+      for (const item of state.items) {
+        const li = document.createElement('li');
+        const text = document.createElement('span');
+        text.textContent = item.text;
+        const del = document.createElement('button');
+        del.textContent = 'Elimina';
+        del.addEventListener('click', () => {
+          if (!confirm('Eliminare "' + item.text + '"?')) return;
+          state.items = state.items.filter(i => i.id !== item.id);
+          saveState();
+        });
+        li.append(text, del);
+        list.append(li);
+      }
+    }
+
+    document.getElementById('addForm').addEventListener('submit', e => {
+      e.preventDefault();
+      const input = document.getElementById('newItem');
+      const text = input.value.trim();
+      if (!text) return;
+      state.items.push({ id: String(Date.now()), text });
+      input.value = '';
+      saveState();
+    });
+
+    document.title = APP_NAME;
+    document.getElementById('appTitle').textContent = APP_NAME;
+    document.getElementById('warning').classList.toggle('hidden', !corruptDataFound);
+    render();
+  </script>
+
+  <!-- INIZIO BACKUP (facoltativo): cancella fino a FINE BACKUP -->
+  <section>
+    <h2>Backup</h2>
+    <button id="btnExport">Esporta</button>
+    <button id="btnImport">Importa</button>
+    <input type="file" id="importFile" accept=".json,application/json" class="hidden">
+  </section>
+  <script>
+    async function exportBackup() {
+      const fileName = STORAGE_KEY + '-' + new Date().toLocaleDateString('sv') + '.json';
+      const json = JSON.stringify(state, null, 2);
+      const title = 'Backup ' + APP_NAME;
+      try {
+        // Nell'APK: file temporaneo e menù di condivisione
+        if (window.Capacitor?.isNativePlatform?.()) {
+          const { Filesystem, Share } = window.Capacitor.Plugins;
+          const { uri } = await Filesystem.writeFile({ path: fileName, data: json, directory: 'CACHE', encoding: 'utf8' });
+          await Share.share({ title, files: [uri] });
+          showMessage('Backup condiviso');
+          return;
+        }
+        const file = new File([json], fileName, { type: 'application/json' });
+        if (navigator.canShare?.({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file], title });
+            showMessage('Backup condiviso');
+            return;
+          } catch (err) {
+            if (err.name === 'AbortError') return;
+          }
+        }
+        const url = URL.createObjectURL(file);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showMessage('File di backup scaricato');
+      } catch (err) {
+        if (/cancel/i.test(err.message)) return;
+        console.error('Backup:', err);
+        showMessage('Errore: backup non salvato');
+      }
+    }
+
+    async function importBackup(file) {
+      try {
+        const data = JSON.parse(await file.text());
+        if (!isValidState(data)) {
+          alert('Il file non è un backup valido di ' + APP_NAME + '.');
+          return;
+        }
+        if (!confirm('Sostituire i dati attuali con quelli del backup?')) return;
+        state = data;
+        saveState();
+        showMessage('Backup importato');
+      } catch (err) {
+        alert('Impossibile leggere il file.');
+      }
+    }
+
+    document.getElementById('btnExport').addEventListener('click', exportBackup);
+    document.getElementById('btnImport').addEventListener('click', () => document.getElementById('importFile').click());
+    document.getElementById('importFile').addEventListener('change', e => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (file) importBackup(file);
+    });
+  </script>
+  <!-- FINE BACKUP -->
+
+  <!-- INIZIO NOTIFICHE (facoltative, solo APK): cancella fino a FINE NOTIFICHE -->
+  <section id="notifySection" class="hidden">
+    <h2>Notifiche</h2>
+    <button id="btnTestNotify">Prova notifica</button>
+  </section>
+  <script>
+    const NOTIFY_HOUR = 11;
+    const NOTIFY_DAYS = 60;
+    const TEST_NOTIFY_ID = 1000;
+    let notifyQueue = Promise.resolve();
+
+    function getNotifier() {
+      const cap = window.Capacitor;
+      if (!cap?.isNativePlatform?.()) return null;
+      return cap.Plugins.LocalNotifications || null;
+    }
+
+    async function hasNotifyPermission(notifier) {
+      let perm = await notifier.checkPermissions();
+      if (perm.display !== 'granted' && perm.display !== 'denied') {
+        perm = await notifier.requestPermissions();
+      }
+      return perm.display === 'granted';
+    }
+
+    // DA ADATTARE: testo dell'avviso per il giorno indicato, null = nessun avviso
+    function notificationFor(day) {
+      if (state.items.length === 0) return null;
+      return { title: APP_NAME, body: 'Voci in elenco: ' + state.items.length };
+    }
+
+    function buildNotifications() {
+      const list = [];
+      const now = new Date();
+      for (let i = 0; i < NOTIFY_DAYS; i++) {
+        const at = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i, NOTIFY_HOUR);
+        if (at <= now) continue;
+        const content = notificationFor(at);
+        if (content) list.push({ id: i + 1, ...content, schedule: { at, allowWhileIdle: true } });
+      }
+      return list;
+    }
+
+    // Cancella e riprogramma tutto, una richiesta alla volta
+    function scheduleNotifications() {
+      const notifier = getNotifier();
+      if (!notifier) return;
+      notifyQueue = notifyQueue.then(async () => {
+        if (!await hasNotifyPermission(notifier)) return;
+        const ids = Array.from({ length: NOTIFY_DAYS }, (_, i) => ({ id: i + 1 }));
+        await notifier.cancel({ notifications: ids });
+        const list = buildNotifications();
+        if (list.length > 0) await notifier.schedule({ notifications: list });
+      }).catch(err => console.error('Notifiche:', err));
+    }
+
+    async function sendTestNotification() {
+      const notifier = getNotifier();
+      if (!notifier) return;
+      try {
+        if (!await hasNotifyPermission(notifier)) {
+          showMessage('Notifiche bloccate: attivale nelle impostazioni di Android');
+          return;
+        }
+        await notifier.schedule({
+          notifications: [{
+            id: TEST_NOTIFY_ID,
+            title: APP_NAME,
+            body: 'Le notifiche funzionano',
+            schedule: { at: new Date(Date.now() + 10000), allowWhileIdle: true }
+          }]
+        });
+        showMessage('Arriva tra circa 10 secondi');
+      } catch (err) {
+        console.error('Notifiche:', err);
+        showMessage('Errore nella notifica di prova');
+      }
+    }
+
+    document.getElementById('btnTestNotify').addEventListener('click', sendTestNotification);
+    document.getElementById('notifySection').classList.toggle('hidden', !getNotifier());
+    changeListeners.push(scheduleNotifications);
+    // Riprogramma anche alla riapertura, così i 60 giorni si rinnovano
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) scheduleNotifications();
+    });
+    scheduleNotifications();
+  </script>
+  <!-- FINE NOTIFICHE -->
+</body>
+</html>
